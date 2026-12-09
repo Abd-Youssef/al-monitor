@@ -1,0 +1,108 @@
+name: Surveillance Action Logement
+
+on:
+  schedule:
+    # Toutes les 5 min (UTC). La fenêtre 7h30-21h heure de Paris (été comme hiver)
+    # est vérifiée par l'étape "Fenêtre horaire" ; hors fenêtre le job s'arrête en quelques secondes.
+    - cron: "*/5 5-19 * * *"
+    - cron: "0 20 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: al-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ACTIVE_START: "07:30"
+  ACTIVE_END: "21:00"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fenêtre horaire (Europe/Paris)
+        id: window
+        run: |
+          now=$(TZ=Europe/Paris date +%H:%M)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || \
+             { [[ ! "$now" < "$ACTIVE_START" ]] && [[ ! "$now" > "$ACTIVE_END" ]]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Hors plage horaire ($now), rien à faire."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.window.outputs.run == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.window.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Installer les dépendances
+        if: steps.window.outputs.run == 'true'
+        run: pip install -q -r requirements.txt
+
+      - name: Configuration (secret AL_ENV)
+        if: steps.window.outputs.run == 'true'
+        env:
+          AL_ENV: ${{ secrets.AL_ENV }}
+        run: |
+          if [ -z "$AL_ENV" ]; then echo "::error::Secret AL_ENV manquant"; exit 1; fi
+          printf '%s\n' "$AL_ENV" > .env
+          chmod 600 .env
+
+      # L'état (offres déjà vues + session) est chiffré avec STATE_KEY avant d'être mis en cache,
+      # car les caches d'un dépôt public peuvent être lus par des workflows de pull requests externes.
+      - name: Restaurer l'état chiffré
+        if: steps.window.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: state.enc
+          key: al-state-${{ github.run_id }}
+          restore-keys: al-state-
+
+      - name: Déchiffrer l'état
+        if: steps.window.outputs.run == 'true'
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -z "$STATE_KEY" ]; then echo "::error::Secret STATE_KEY manquant"; exit 1; fi
+          mkdir -p data
+          if [ -f state.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in state.enc \
+              | tar -xz -C data || { echo "::warning::État illisible, redémarrage à zéro"; rm -rf data/*; }
+          fi
+
+      - name: Vérifier les nouvelles offres
+        if: steps.window.outputs.run == 'true'
+        env:
+          BROWSER_CHANNEL: chrome
+          HEADLESS: "true"
+          DATA_DIR: data
+          LOG_LEVEL: WARNING   # journaux publics : pas d'annonces ni de critères affichés
+          ALERT_AFTER_FAILURES: "3"
+        run: python -m al_monitor --once
+
+      - name: Chiffrer l'état
+        if: always() && steps.window.outputs.run == 'true'
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          rm -rf data/debug data/monitor.log state.enc
+          [ -n "$STATE_KEY" ] && [ -d data ] || exit 0
+          tar -czf - -C data . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:STATE_KEY -out state.enc
+          rm -f .env
+
+      - name: Sauvegarder l'état chiffré
+        if: always() && steps.window.outputs.run == 'true' && hashFiles('state.enc') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.enc
+          key: al-state-${{ github.run_id }}
