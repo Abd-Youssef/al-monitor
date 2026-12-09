@@ -113,3 +113,5 @@ Les tests de bout en bout simulent le site (connexion Auth0, API paginée, expir
 
 - Gardez un intervalle raisonnable (≥ 5 min) pour respecter le site et ses conditions d'utilisation.
 - `.env` et `data/` contiennent des secrets (mot de passe, tokens) : ne les committez pas (voir `.gitignore`).
+
+ 
